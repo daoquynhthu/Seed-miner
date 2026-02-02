@@ -10,11 +10,56 @@ void upload_weyl_inc(const uint64_t* host_inc) {
 
 // Device helper: read 16-bit address
 __device__ __forceinline__ uint16_t read_addr_gpu(const uint8_t* mem, int start) {
+    int offset = start & 0xFFFF;
     uint16_t val = 0;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        int pos = (start + i) & 0xFFFF; // MEM_SIZE = 65536
-        val = (val << 1) | mem[pos];
+    
+    // Fast path: No wrap-around
+    if (offset <= 65520) {
+        // Optimization: Aligned reads with funnel shift reconstruction
+        // This avoids "misaligned address" errors on strict architectures/settings
+        
+        uint64_t aligned_offset = offset & ~7;
+        int rem = offset & 7;
+        const uint64_t* ptr = (const uint64_t*)(mem + aligned_offset);
+        
+        uint64_t w0 = __ldg(ptr);
+        uint64_t w1 = __ldg(ptr + 1);
+        uint64_t w2 = 0;
+        
+        // Read w2 only if needed (rem > 0) to avoid OOB reads
+        if (rem > 0) {
+            w2 = __ldg(ptr + 2);
+        }
+        
+        uint64_t v0, v1;
+        if (rem == 0) {
+            v0 = w0;
+            v1 = w1;
+        } else {
+            // Little Endian Funnel Shift
+            // We want bytes [rem .. rem+7] from w0/w1 pair
+            // w0 >> (rem*8) gives lower part
+            // w1 << ((8-rem)*8) gives upper part
+            int shift_right = rem * 8;
+            int shift_left = (8 - rem) * 8;
+            v0 = (w0 >> shift_right) | (w1 << shift_left);
+            v1 = (w1 >> shift_right) | (w2 << shift_left);
+        }
+        
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            val = (val << 1) | ((v0 >> (i * 8)) & 0xFF);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            val = (val << 1) | ((v1 >> (i * 8)) & 0xFF);
+        }
+    } else {
+        // Fallback: Wrap-around case
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            val = (val << 1) | __ldg(&mem[(offset + i) & 0xFFFF]);
+        }
     }
     return val;
 }
@@ -23,13 +68,16 @@ __global__ void scan_candidates_kernel(
     const int64_t* step_counts,
     const uint8_t* stuck_flags,
     const int64_t* saved_milestones,
-    const uint64_t* seed_offsets, // Need this to pass offset to host
+    const uint64_t* seed_offsets,
+    const uint32_t* active_pages,
+    const int64_t* flip_counts,
     int num_instances,
     int* d_reset_count,
     int32_t* d_reset_indices,
     int* d_save_count,
     int32_t* d_save_indices,
-    int* d_save_offsets_indices,
+    int32_t* d_save_active_counts,
+    int64_t* d_save_flip_counts,
     unsigned long long* d_max_steps
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -42,28 +90,40 @@ __global__ void scan_candidates_kernel(
     bool is_stuck = stuck_flags[idx];
     int64_t last_saved = saved_milestones[idx];
 
-    // Check for reset conditions
     bool need_reset = false;
-    if (steps > 50000000) { // Fuse
+
+    if (is_stuck) {
         need_reset = true;
-    } else if (is_stuck) {
+    } else if (steps >= 1000000) { // L1 Threshold: 1M
+        // Complexity Check
+        int active_page_count = 0;
+        #pragma unroll
+        for(int k=0; k<8; ++k) {
+             active_page_count += __popc(active_pages[(int64_t)idx * 8 + k]);
+        }
+        
+        int64_t flips = flip_counts[idx];
+        
+        // Strict Quality Criteria:
+        // 1. Touched > 2 pages (512 bytes)
+        // 2. Performed significant writes (flips > 1000)
+        if (active_page_count > 2 && flips > 1000) {
+            // Save only if not already saved
+            if (last_saved < 1000000) {
+                 int pos = atomicAdd(d_save_count, 1);
+                 d_save_indices[pos] = idx;
+                 d_save_active_counts[pos] = active_page_count;
+                 d_save_flip_counts[pos] = flips;
+            }
+        }
+        
+        // Save-and-Kill: Always reset after reaching 1M to maximize efficiency
         need_reset = true;
     }
 
     if (need_reset) {
         int pos = atomicAdd(d_reset_count, 1);
-        // We assume buffer is large enough (max num_instances)
-        // But in miner.cu we usually limit batch reset size.
-        // However, here we can capture ALL candidates and let host decide,
-        // OR we just capture up to a limit.
-        // For simplicity and safety, let's assume buffers are num_instances sized.
         d_reset_indices[pos] = idx;
-    } else {
-        // Check for save conditions (only if not resetting)
-        if (steps >= 1000000 && last_saved < 1000000) {
-            int pos = atomicAdd(d_save_count, 1);
-            d_save_indices[pos] = idx;
-        }
     }
 }
 
@@ -120,7 +180,7 @@ __global__ void vm_step_kernel(
     int32_t* pcs,
     int64_t* step_counts,
     uint8_t* stuck_flags,
-    int32_t* pc_histories,
+    int64_t* pc_histories,
     int64_t* flip_counts,
     uint32_t* active_pages,
     int num_instances,
@@ -143,10 +203,15 @@ __global__ void vm_step_kernel(
     // [2]: Short-term Snapshot PC (Rolling 128-step window)
     // [3]: Short-term Snapshot FlipCount
     
-    int32_t long_pc = pc_histories[(int64_t)idx * HIST_SIZE + 0];
-    int32_t long_flip = pc_histories[(int64_t)idx * HIST_SIZE + 1];
-    int32_t short_pc = pc_histories[(int64_t)idx * HIST_SIZE + 2];
-    int32_t short_flip = pc_histories[(int64_t)idx * HIST_SIZE + 3];
+    int32_t long_pc = (int32_t)pc_histories[(int64_t)idx * HIST_SIZE + 0];
+    int64_t long_flip = pc_histories[(int64_t)idx * HIST_SIZE + 1];
+    int32_t short_pc = (int32_t)pc_histories[(int64_t)idx * HIST_SIZE + 2];
+    int64_t short_flip = pc_histories[(int64_t)idx * HIST_SIZE + 3];
+
+    // A2 Optimization: Register Buffering for Active Pages
+    // 65536 bytes / 256 bytes per page = 256 bits = 8 x 32-bit words
+    // Accumulate changes locally to avoid global atomic contention
+    uint32_t local_active_pages[8] = {0};
 
     for (int s = 0; s < steps_to_run; ++s) {
         uint8_t opcode = my_mem[pc];
@@ -173,12 +238,12 @@ __global__ void vm_step_kernel(
             modified_addr = d_addr;
         }
 
-        // Active page recording
+        // Active page recording (Local Buffer)
         if (modified_addr != -1) {
             int page_idx = modified_addr >> 8; // div 256
             int word_idx = page_idx >> 5;      // div 32
             int bit_in_word = page_idx & 31;   // mod 32
-            atomicOr(&active_pages[(int64_t)idx * PAGE_BITMAP_SIZE + word_idx], (1u << bit_in_word));
+            local_active_pages[word_idx] |= (1u << bit_in_word);
         }
 
         step_count++;
@@ -190,12 +255,14 @@ __global__ void vm_step_kernel(
         //    Catches small, tight loops immediately (eliminates "sampling blind spots").
 
         bool update_long = ((step_count & (step_count - 1)) == 0); // Power of 2
-        bool update_short = ((step_count & 127) == 0);             // Every 128 steps
+        bool update_short = ((step_count & 63) == 0);              // Every 64 steps
 
         if (update_long) {
             long_pc = pc;
-            long_flip = (int32_t)flip_count;
+            long_flip = flip_count;
         } else {
+            // Strict check: If PC matches long-term snapshot, we consider it a loop.
+            // This catches "flip traps" where flip_count increases but PC loops.
             if (pc == long_pc) {
                 stuck_flags[idx] = 1;
                 break;
@@ -208,13 +275,21 @@ __global__ void vm_step_kernel(
 
         if (update_short) {
             short_pc = pc;
-            short_flip = (int32_t)flip_count;
+            short_flip = flip_count;
         } else {
-            // Only check short-term if not just updated
-            if (pc == short_pc && (int32_t)flip_count == short_flip) {
+            // Short-term: Require EXACT match (PC and Flip) to avoid killing valid tight loops
+            if (pc == short_pc && flip_count == short_flip) {
                 stuck_flags[idx] = 1;
                 break;
             }
+        }
+    }
+
+    // Flush local active pages to global memory
+    #pragma unroll
+    for(int i=0; i<8; ++i) {
+        if (local_active_pages[i] != 0) {
+            atomicOr(&active_pages[(int64_t)idx * PAGE_BITMAP_SIZE + i], local_active_pages[i]);
         }
     }
 
@@ -251,7 +326,7 @@ __global__ void reset_instances_kernel(
     uint8_t* stuck_flags,
     int64_t* flip_counts,
     int64_t* saved_milestones,
-    int32_t* pc_histories,
+    int64_t* pc_histories,
     uint32_t* active_pages,
     uint64_t* seeds,
     const uint64_t* new_seed_values

@@ -23,6 +23,9 @@ struct MinerState {
     std::atomic<uint64_t> count_L1; // > 1M (GPU Found)
     std::atomic<uint64_t> count_L2; // > 10M
     std::atomic<uint64_t> count_L3; // > 100M
+    
+    // History Max Steps
+    std::atomic<int64_t> max_steps_history;
 };
 
 class Miner {
@@ -47,9 +50,8 @@ private:
     
     // CPU Validation
     void run_cpu_simulation(std::vector<uint8_t>& mem, int32_t& pc, int64_t& steps, int64_t max_steps);
-    void process_validation_queue();
-    
-    // Weyl sequence helpers
+    // void process_validation_queue(); // Removed
+    void process_found_seed(uint64_t seed_offset, int64_t initial_steps, int active_pages = 0, int64_t flip_count = 0); // New synchronous handler
     void init_weyl_state();
     void compute_weyl_seed(uint64_t* dest, const uint64_t* base, const uint64_t* inc, uint64_t index);
 
@@ -78,7 +80,7 @@ private:
     int32_t* d_pcs_;
     int64_t* d_step_counts_;
     uint8_t* d_stuck_flags_;
-    int32_t* d_pc_histories_;
+    int64_t* d_pc_histories_;
     int64_t* d_flip_counts_;
     uint32_t* d_active_pages_;
     int64_t* d_saved_milestones_;
@@ -109,6 +111,8 @@ private:
     int* d_save_counts_;
     int32_t* d_reset_indices_buffer_; // Holds indices to reset
     int32_t* d_save_indices_buffer_;  // Holds indices to save
+    int32_t* d_save_active_counts_buffer_; // Holds active pages for saved seeds
+    int64_t* d_save_flip_counts_buffer_;   // Holds flip counts for saved seeds
     uint64_t* d_base_state_;          // Buffer for Weyl Base State (8KB)
 
     // Host side buffers for scan results
@@ -116,6 +120,8 @@ private:
     int h_save_counts_[2];
     std::vector<int32_t> h_reset_indices_buffer_;
     std::vector<int32_t> h_save_indices_buffer_;
+    std::vector<int32_t> h_save_active_counts_buffer_;
+    std::vector<int64_t> h_save_flip_counts_buffer_;
     
     // Helper to process a stream batch
     void process_stream_batch(cudaStream_t stream, int stream_idx, int start_idx, int count);
@@ -124,20 +130,20 @@ private:
     // int32_t* d_reset_indices_; // Removed, using d_reset_indices_buffer_
     std::vector<uint64_t> h_new_seed_values_;
 
-    // Threading
-    std::vector<std::thread> validator_threads_;
-    std::thread writer_thread_;
+    // Threading (Removed - Synchronous processing)
+    // std::vector<std::thread> validator_threads_;
+    // std::thread writer_thread_;
     
-    // Queues (Simple thread-safe implementation needed)
-    // For simplicity, using std::mutex
+    // Queues (Removed)
+    /*
     struct ValidationItem {
         uint64_t seed_offset;
-        // std::vector<uint8_t> seed_memory; // Commented out, using offset again
         uint64_t initial_steps;
     };
     std::queue<ValidationItem> validation_queue_;
     std::mutex validation_mutex_;
     std::atomic<bool> validation_running_;
+    */
     int reset_batch_limit_;
     bool has_checkpoint_seeds_;
     std::vector<uint8_t> checkpoint_seeds_;
@@ -151,6 +157,15 @@ private:
     
     // Dedicated Database
     Database db_;
+    
+    // IO Acceleration
+    std::thread io_thread_;
+    std::atomic<bool> io_running_;
+    std::mutex io_mutex_;
+    std::condition_variable io_cv_;
+    std::queue<SolutionRecord> solutions_queue_;
+    
+    void io_loop();
 };
 
 #endif

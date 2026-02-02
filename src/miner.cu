@@ -33,14 +33,8 @@ static uint64_t hash_seed_memory(const uint8_t* mem, int mem_size) {
 
 
 
-static int count_bits_u32(uint32_t value) {
-    int count = 0;
-    while (value) {
-        value &= (value - 1);
-        count++;
-    }
-    return count;
-}
+// count_bits_u32 removed to fix warning
+// static int count_bits_u32(uint32_t value) { ... }
 
 Miner::Miner(int num_instances, int mem_size, int steps_per_batch) 
     : num_instances_(num_instances), mem_size_(mem_size), running_(false), steps_per_batch_(steps_per_batch),
@@ -51,13 +45,14 @@ Miner::Miner(int num_instances, int mem_size, int steps_per_batch)
       db_("solutions.bin")
 {
     state_.gpu_offset = 0;
-    state_.total_seeds_saved.store(0);
-    state_.total_processed_steps.store(0);
-    state_.total_eliminated_seeds.store(0);
+    state_.total_seeds_saved = 0;
+    state_.total_processed_steps = 0;
+    state_.total_eliminated_seeds = 0;
     state_.cumulative_time_sec = 0.0;
-    state_.count_L1.store(0);
-    state_.count_L2.store(0);
-    state_.count_L3.store(0);
+    state_.count_L1 = 0;
+    state_.count_L2 = 0;
+    state_.count_L3 = 0;
+    state_.max_steps_history = 0;
     
     // DEBUG: Force start offset to problematic range
     // state_.gpu_offset = 65536; 
@@ -69,7 +64,10 @@ Miner::Miner(int num_instances, int mem_size, int steps_per_batch)
     std::memset(weyl_initial_state_, 0, sizeof(weyl_initial_state_));
     std::memset(weyl_inc_, 0, sizeof(weyl_inc_));
     
-    load_checkpoint();
+    // Check for existing checkpoint
+    if (std::filesystem::exists(checkpoint_file_)) {
+        load_checkpoint();
+    }
     
     // Check if Weyl state loaded (simple check: increment must be odd)
     if ((weyl_inc_[0] & 1) == 0) {
@@ -89,25 +87,36 @@ Miner::Miner(int num_instances, int mem_size, int steps_per_batch)
     h_new_seed_values_.resize(reset_batch_limit_);
     indices_to_reset_.reserve(num_instances);
     
-    validation_running_ = true;
-    
-    // User requested to reduce CPU usage. 
-    // Using too many threads causes context switching overhead and slows down the main GPU loop.
-    // 4 threads should be sufficient for validation without starving the GPU driver.
+    // validation_running_ = true; // 4 threads should be sufficient for validation without starving the GPU driver.
+    /*
     int num_threads = 4;
-    
     std::cout << "Starting " << num_threads << " validation threads..." << std::endl;
     for(int i=0; i<num_threads; ++i) {
         validator_threads_.emplace_back(&Miner::process_validation_queue, this);
     }
+    */
+    
+    // Start IO thread
+    io_running_ = true;
+    io_thread_ = std::thread(&Miner::io_loop, this);
 }
 
 Miner::~Miner() {
     stop();
-    validation_running_ = false;
+    // validation_running_ = false;
+    /*
     for(auto& t : validator_threads_) {
         if(t.joinable()) t.join();
     }
+    */
+    
+    // Stop IO thread
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        io_running_ = false;
+        io_cv_.notify_all();
+    }
+    if (io_thread_.joinable()) io_thread_.join();
     
     if (d_mem_ptrs_) cudaFree(d_mem_ptrs_);
     for (auto* ptr : d_mem_chunks_) {
@@ -191,11 +200,15 @@ void Miner::init_cuda() {
     CHECK_CUDA(cudaMalloc(&d_save_counts_, 2 * sizeof(int)));
     CHECK_CUDA(cudaMalloc(&d_reset_indices_buffer_, num_instances_ * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&d_save_indices_buffer_, num_instances_ * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_save_active_counts_buffer_, num_instances_ * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_save_flip_counts_buffer_, num_instances_ * sizeof(int64_t)));
     
     // Allocate host pinned memory for async copies if possible (or standard vector)
     // For simplicity, using vectors.
     h_reset_indices_buffer_.resize(num_instances_);
     h_save_indices_buffer_.resize(num_instances_);
+    h_save_active_counts_buffer_.resize(num_instances_);
+    h_save_flip_counts_buffer_.resize(num_instances_);
 
     size_t chunk_bytes = 512ull * 1024 * 1024;
     if (chunk_bytes < static_cast<size_t>(mem_size_)) {
@@ -232,7 +245,7 @@ void Miner::init_cuda() {
     CHECK_CUDA(cudaMalloc(&d_pcs_, num_instances_ * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&d_step_counts_, num_instances_ * sizeof(int64_t)));
     CHECK_CUDA(cudaMalloc(&d_stuck_flags_, num_instances_ * sizeof(uint8_t)));
-    CHECK_CUDA(cudaMalloc(&d_pc_histories_, num_instances_ * HIST_SIZE * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_pc_histories_, num_instances_ * HIST_SIZE * sizeof(int64_t)));
     CHECK_CUDA(cudaMalloc(&d_flip_counts_, num_instances_ * sizeof(int64_t)));
     CHECK_CUDA(cudaMalloc(&d_active_pages_, num_instances_ * PAGE_BITMAP_SIZE * sizeof(uint32_t)));
     // CHECK_CUDA(cudaMalloc(&d_reset_indices_, num_instances_ * sizeof(int32_t)));
@@ -430,12 +443,15 @@ void Miner::process_stream_batch(cudaStream_t stream, int stream_idx, int start_
         d_stuck_flags_ + start_idx,
         d_saved_milestones_ + start_idx,
         nullptr, // seed_offsets not needed
+        d_active_pages_ + (size_t)start_idx * PAGE_BITMAP_SIZE,
+        d_flip_counts_ + start_idx,
         count,
         d_reset_counts_ + stream_idx,
         d_reset_indices_buffer_ + start_idx,
         d_save_counts_ + stream_idx,
         d_save_indices_buffer_ + start_idx,
-        nullptr,
+        d_save_active_counts_buffer_ + start_idx,
+        d_save_flip_counts_buffer_ + start_idx,
         d_max_steps_
     );
     
@@ -476,6 +492,32 @@ void Miner::run() {
         int r_count0 = h_reset_counts_[0];
         int s_count0 = h_save_counts_[0];
         
+        // Handle Saves S0
+        if (s_count0 > 0) {
+             CHECK_CUDA(cudaMemcpy(h_save_indices_buffer_.data(), d_save_indices_buffer_, s_count0 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+             CHECK_CUDA(cudaMemcpy(h_save_active_counts_buffer_.data(), d_save_active_counts_buffer_, s_count0 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+             CHECK_CUDA(cudaMemcpy(h_save_flip_counts_buffer_.data(), d_save_flip_counts_buffer_, s_count0 * sizeof(int64_t), cudaMemcpyDeviceToHost));
+
+             for(int k=0; k<s_count0; ++k) {
+                 int idx = h_save_indices_buffer_[k];
+                 int active = h_save_active_counts_buffer_[k];
+                 int64_t flips = h_save_flip_counts_buffer_[k];
+                 
+                 // Directly process the seed synchronously
+                 process_found_seed(h_seed_offsets_[idx], 1000000, active, flips);
+                 
+                 state_.total_seeds_saved.fetch_add(1);
+                 state_.count_L1.fetch_add(1);
+                 h_saved_milestones_[idx] = 1000000;
+             }
+             
+             // Update milestones on GPU
+             int s_blocks = (s_count0 + threads - 1) / threads;
+             save_milestones_kernel<<<s_blocks, threads, 0, stream0_>>>(
+                 d_save_indices_buffer_, s_count0, d_step_counts_, d_saved_milestones_
+             );
+        }
+
         // Handle Resets S0
         if (r_count0 > 0) {
             // Copy indices (Synchronous because vector is pageable)
@@ -524,49 +566,39 @@ void Miner::run() {
             }
             state_.gpu_offset += r_count0;
         }
-        
-        // Handle Saves S0
-        if (s_count0 > 0) {
-             CHECK_CUDA(cudaMemcpy(h_save_indices_buffer_.data(), d_save_indices_buffer_, s_count0 * sizeof(int32_t), cudaMemcpyDeviceToHost));
-             for(int k=0; k<s_count0; ++k) {
-                 int idx = h_save_indices_buffer_[k];
-                 {
-                    std::lock_guard<std::mutex> lock(validation_mutex_);
-                    ValidationItem item;
-                    item.seed_offset = h_seed_offsets_[idx];
-                    item.initial_steps = 1000000;
-                    validation_queue_.push(std::move(item));
-                 }
-                 state_.total_seeds_saved.fetch_add(1);
-                 state_.count_L1.fetch_add(1);
-                 h_saved_milestones_[idx] = 1000000; // Update host mirror
-                 
-                 // Update device milestone to prevent repeated saving
-                 // We can do this with a small kernel or just copy 1 val?
-                 // Or launch a kernel to update milestones for these indices.
-                 // For now, simpler: reset_instances_kernel resets it.
-                 // But for SAVED instances, we need to update d_saved_milestones_[idx] = 1000000.
-                 // Otherwise scan_kernel will pick it up again next batch.
-                 // We need a small update kernel or copy.
-                 // Let's launch a small helper kernel `save_milestones_kernel`?
-                 // I see `save_milestones_kernel` in kernels.cu! I can use it.
-             }
-             
-             // Update milestones on GPU
-             // We can use d_save_indices_buffer_ which contains indices.
-             // But we need to update them to current step count or 1000000.
-             // save_milestones_kernel takes step_counts and writes to saved_milestones.
-             int s_blocks = (s_count0 + threads - 1) / threads;
-             save_milestones_kernel<<<s_blocks, threads, 0, stream0_>>>(
-                 d_save_indices_buffer_, s_count0, d_step_counts_, d_saved_milestones_
-             );
-        }
 
         // --- Process Stream 1 ---
         CHECK_CUDA(cudaStreamSynchronize(stream1_));
         
         int r_count1 = h_reset_counts_[1];
         int s_count1 = h_save_counts_[1];
+        
+        if (s_count1 > 0) {
+             CHECK_CUDA(cudaMemcpy(h_save_indices_buffer_.data(), d_save_indices_buffer_ + half, s_count1 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+             CHECK_CUDA(cudaMemcpy(h_save_active_counts_buffer_.data(), d_save_active_counts_buffer_ + half, s_count1 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+             CHECK_CUDA(cudaMemcpy(h_save_flip_counts_buffer_.data(), d_save_flip_counts_buffer_ + half, s_count1 * sizeof(int64_t), cudaMemcpyDeviceToHost));
+             
+             for(int k=0; k<s_count1; ++k) h_save_indices_buffer_[k] += half; // Globalize for Host use
+             
+             for(int k=0; k<s_count1; ++k) {
+                 int idx = h_save_indices_buffer_[k];
+                 int active = h_save_active_counts_buffer_[k];
+                 int64_t flips = h_save_flip_counts_buffer_[k];
+                 
+                 // Directly process the seed synchronously
+                 process_found_seed(h_seed_offsets_[idx], 1000000, active, flips);
+                 
+                 state_.total_seeds_saved.fetch_add(1);
+                 state_.count_L1.fetch_add(1);
+                 h_saved_milestones_[idx] = 1000000;
+             }
+             
+             int s_blocks = (s_count1 + threads - 1) / threads;
+             // Use local indices (in d_save_indices_buffer_ + half) and offset arrays
+             save_milestones_kernel<<<s_blocks, threads, 0, stream1_>>>(
+                 d_save_indices_buffer_ + half, s_count1, d_step_counts_ + half, d_saved_milestones_ + half
+             );
+        }
         
         if (r_count1 > 0) {
             CHECK_CUDA(cudaMemcpy(h_reset_indices_buffer_.data(), d_reset_indices_buffer_ + half, r_count1 * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -625,31 +657,6 @@ void Miner::run() {
             state_.gpu_offset += r_count1;
         }
         
-        if (s_count1 > 0) {
-             CHECK_CUDA(cudaMemcpy(h_save_indices_buffer_.data(), d_save_indices_buffer_ + half, s_count1 * sizeof(int32_t), cudaMemcpyDeviceToHost));
-             for(int k=0; k<s_count1; ++k) h_save_indices_buffer_[k] += half; // Globalize for Host use
-             
-             for(int k=0; k<s_count1; ++k) {
-                 int idx = h_save_indices_buffer_[k];
-                 {
-                    std::lock_guard<std::mutex> lock(validation_mutex_);
-                    ValidationItem item;
-                    item.seed_offset = h_seed_offsets_[idx];
-                    item.initial_steps = 1000000;
-                    validation_queue_.push(std::move(item));
-                 }
-                 state_.total_seeds_saved.fetch_add(1);
-                 state_.count_L1.fetch_add(1);
-                 h_saved_milestones_[idx] = 1000000;
-             }
-             
-             int s_blocks = (s_count1 + threads - 1) / threads;
-             // Use local indices (in d_save_indices_buffer_ + half) and offset arrays
-             save_milestones_kernel<<<s_blocks, threads, 0, stream1_>>>(
-                 d_save_indices_buffer_ + half, s_count1, d_step_counts_ + half, d_saved_milestones_ + half
-             );
-        }
-        
         // Update stats
         steps_since_print += steps_per_batch_;
         state_.total_processed_steps.fetch_add((uint64_t)num_instances_ * steps_per_batch_);
@@ -662,6 +669,10 @@ void Miner::run() {
             unsigned long long max_val = 0;
             CHECK_CUDA(cudaMemcpy(&max_val, d_max_steps_, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
             current_max_steps = (int64_t)max_val;
+            
+            // Update historical max
+            int64_t old_max = state_.max_steps_history.load();
+            while (current_max_steps > old_max && !state_.max_steps_history.compare_exchange_weak(old_max, current_max_steps));
             
             // Reset max steps on GPU for next window
             CHECK_CUDA(cudaMemset(d_max_steps_, 0, sizeof(unsigned long long)));
@@ -686,10 +697,8 @@ void Miner::run() {
             std::cout << "\r" 
                       << std::fixed << std::setprecision(1) << mips << "M/s | "
                       << "Drp:" << state_.total_eliminated_seeds.load() << " | "
-                      << "L1:" << state_.count_L1.load() << " "
-                      << "L2:" << state_.count_L2.load() << " "
-                      << "L3:" << state_.count_L3.load() << " | "
-                      << "Max:" << current_max_steps << " | "
+                      << "Saved:" << state_.total_seeds_saved.load() << " | "
+                      << "Max:" << state_.max_steps_history.load() << " | "
                       << "T:" << std::setfill('0') << std::setw(2) << hours << ":" 
                       << std::setw(2) << minutes << ":" << std::setw(2) << seconds 
                       << "   " << std::flush;
@@ -713,10 +722,15 @@ void Miner::run() {
 
 
 void Miner::save_checkpoint() {
+    // Atomic checkpointing: Write to temp file first, then rename.
+    // This prevents corruption if the process crashes during write.
+    std::string temp_file = checkpoint_file_ + ".tmp";
+    
     CHECK_CUDA(cudaMemcpy(h_pcs_.data(), d_pcs_, num_instances_ * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(h_step_counts_.data(), d_step_counts_, num_instances_ * sizeof(int64_t), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(h_seeds_.data(), d_seeds_, num_instances_ * sizeof(uint64_t), cudaMemcpyDeviceToHost));
-    std::ofstream ofs(checkpoint_file_, std::ios::binary);
+    
+    std::ofstream ofs(temp_file, std::ios::binary);
     if (ofs.is_open()) {
         ofs.write(reinterpret_cast<const char*>(&state_.gpu_offset), sizeof(state_.gpu_offset));
         uint64_t total_seeds_saved = state_.total_seeds_saved.load();
@@ -751,20 +765,26 @@ void Miner::save_checkpoint() {
              current_total_time += std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
         }
         ofs.write(reinterpret_cast<const char*>(&current_total_time), sizeof(current_total_time));
-    }
-    std::ofstream pending_ofs(pending_validation_file_, std::ios::trunc);
-    if (pending_ofs.is_open()) {
-        std::queue<ValidationItem> queue_copy;
-        {
-            std::lock_guard<std::mutex> lock(validation_mutex_);
-            queue_copy = validation_queue_;
+        
+        // Save Max History (Append at end for backward compatibility)
+        int64_t max_hist = state_.max_steps_history.load();
+        ofs.write(reinterpret_cast<const char*>(&max_hist), sizeof(max_hist));
+        
+        // Flush and close to ensure data is on disk
+        ofs.flush();
+        ofs.close();
+        
+        // Atomic rename
+        // std::filesystem::rename is atomic on POSIX, and generally safe on Windows (MoveFileEx)
+        try {
+            std::filesystem::rename(temp_file, checkpoint_file_);
+            // std::cout << "Checkpoint saved successfully." << std::endl;
+        } catch (const std::filesystem::filesystem_error& e) {
+            std::cerr << "Error renaming checkpoint file: " << e.what() << std::endl;
         }
-        while (!queue_copy.empty()) {
-            const auto& item = queue_copy.front();
-            pending_ofs << item.seed_offset << "," << item.initial_steps << "\n";
-            queue_copy.pop();
-        }
     }
+    
+    // No need to save pending_validation_file_ as we removed the queue
 }
 
 void Miner::load_checkpoint() {
@@ -793,6 +813,7 @@ void Miner::load_checkpoint() {
              state_.count_L2.store(count_L2);
              state_.count_L3.store(count_L3);
         }
+        
         if (ifs.peek() != EOF) {
             uint64_t instance_count = 0;
             ifs.read(reinterpret_cast<char*>(&instance_count), sizeof(instance_count));
@@ -843,6 +864,15 @@ void Miner::load_checkpoint() {
                         state_.cumulative_time_sec = loaded_time;
                     }
                 }
+                
+                // Try read Max History (Appended after time)
+                if (ifs.peek() != EOF) {
+                    int64_t max_hist = 0;
+                    ifs.read(reinterpret_cast<char*>(&max_hist), sizeof(max_hist));
+                    if (ifs.good()) {
+                        state_.max_steps_history.store(max_hist);
+                    }
+                }
             }
         }
         // Removed seed_counter_ and seed_mems loading logic
@@ -850,24 +880,57 @@ void Miner::load_checkpoint() {
         std::cout << "Checkpoint loaded. Resuming from offset " << state_.gpu_offset << std::endl;
     }
     
-    std::ifstream pending_ifs(pending_validation_file_);
-    if (pending_ifs.is_open()) {
-        std::string line;
-        while (std::getline(pending_ifs, line)) {
-            if (line.empty()) continue;
-            size_t comma = line.find(',');
-            if (comma == std::string::npos) continue;
-            
-            try {
-                uint64_t offset = std::stoull(line.substr(0, comma));
-                uint64_t initial_steps = std::stoull(line.substr(comma + 1));
-                
-                std::lock_guard<std::mutex> lock(validation_mutex_);
-                validation_queue_.push({offset, initial_steps});
-            } catch (...) {}
-        }
+    // Removed pending validation loading logic
+}
+
+void Miner::process_found_seed(uint64_t seed_offset, int64_t initial_steps, int active_pages, int64_t flip_count) {
+     // uint64_t seed_val;
+     // We need to recompute the seed value from offset
+     // This is cheap compared to I/O
+     // compute_weyl_seed requires an array
+    
+    // ... Actually we can't easily recompute the seed value without a buffer.
+    // However, the `save_found_seed` function expects `seed_val`.
+    // BUT, wait, `save_found_seed` writes `rec.seed_offset = seed_val`.
+    // And `process_found_seed` is called with `h_seed_offsets_[idx]`.
+    // So the first argument is actually the OFFSET, not the value.
+    // Let's check `save_found_seed` implementation.
+    // rec.seed_offset = seed_val; -> Yes, it stores the offset.
+    // So we don't need the actual 65536-bit seed value for the record, just the offset.
+    
+    // CPU Simulation was removed, so we don't have `active_pages` and `flip_count` from CPU.
+    // BUT we now pass them from GPU!
+    
+    int grade = 0;
+    std::string label = "Unknown";
+    std::string category = "Unknown";
+
+    // Grade based on the steps reported by GPU
+    if (initial_steps >= 100000000) { // L3
+        grade = 3;
+        label = "L3_100M+";
+        category = "L3";
+    } else if (initial_steps >= 10000000) { // L2
+        grade = 2;
+        label = "L2_10M+";
+        category = "L2";
+    } else if (initial_steps >= 1000000) { // L1
+        grade = 1;
+        label = "L1_1M+";
+        category = "L1";
+    }
+
+    if (grade > 0) {
+        save_found_seed(seed_offset, initial_steps, grade, label, category, active_pages, flip_count);
     }
 }
+
+// Removed process_validation_queue function entirely
+/*
+void Miner::process_validation_queue() {
+    // ...
+}
+*/
 
 void Miner::save_found_seed(uint64_t seed_val, int64_t steps, int grade, const std::string& label, const std::string& category, int active_pages, int64_t flip_count) {
     // Open in append mode
@@ -881,11 +944,16 @@ void Miner::save_found_seed(uint64_t seed_val, int64_t steps, int grade, const s
     rec.flip_count = flip_count;
     std::strncpy(rec.category, category.c_str(), sizeof(rec.category)-1);
     rec.category[sizeof(rec.category)-1] = '\0';
-    db_.write(rec);
+    
+    // Push to IO queue
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        solutions_queue_.push(rec);
+    }
+    io_cv_.notify_one();
 
-    // Write to CSV (Human Readable)
-    // Note: This might be slower due to text formatting and file open/close, 
-    // but with multi-threading it shouldn't block the main loop.
+    // Write to CSV (Disabled for performance)
+    /*
     static std::mutex csv_mutex;
     std::lock_guard<std::mutex> lock(csv_mutex);
     std::ofstream ofs(solutions_file_, std::ios::app);
@@ -897,6 +965,28 @@ void Miner::save_found_seed(uint64_t seed_val, int64_t steps, int grade, const s
             << category << ","
             << active_pages << ","
             << flip_count << "\n";
+    }
+    */
+}
+
+void Miner::io_loop() {
+    while (io_running_) {
+        std::vector<SolutionRecord> batch;
+        {
+            std::unique_lock<std::mutex> lock(io_mutex_);
+            io_cv_.wait(lock, [this] { return !solutions_queue_.empty() || !io_running_; });
+            
+            while (!solutions_queue_.empty() && batch.size() < 1000) {
+                batch.push_back(solutions_queue_.front());
+                solutions_queue_.pop();
+            }
+        }
+        
+        if (!batch.empty()) {
+            for (const auto& rec : batch) {
+                db_.write(rec);
+            }
+        }
     }
 }
 
@@ -983,68 +1073,17 @@ void Miner::run_cpu_simulation(std::vector<uint8_t>& mem, int32_t& pc, int64_t& 
     RunCpuVm(mem, pc, steps, max_steps);
 }
 
+// Added back run_cpu_vm_with_metrics helper for use in process_found_seed if we want metrics
+// But process_found_seed currently calls run_cpu_simulation. 
+// We should update process_found_seed to use metrics if we want them.
+// For now, let's just comment out the unused parts.
+/*
 static void run_cpu_vm_with_metrics(std::vector<uint8_t>& mem, int32_t& pc, int64_t& steps, int64_t max_steps, int64_t& flip_count, uint32_t* active_pages) {
-    while (steps < max_steps) {
-        uint8_t opcode = mem[pc];
-        int modified_addr = -1;
-
-        if (opcode == 0) {
-            uint16_t p = read_addr_cpu(mem.data(), pc + 1);
-            uint16_t a = read_addr_cpu(mem.data(), pc + 17);
-            uint16_t b = read_addr_cpu(mem.data(), pc + 33);
-
-            uint8_t old_val = mem[p];
-            mem[p] = 1 - old_val;
-            pc = (old_val == 0) ? a : b;
-            flip_count++;
-            modified_addr = p;
-        } else {
-            uint16_t s_addr = read_addr_cpu(mem.data(), pc + 1);
-            uint16_t d_addr = read_addr_cpu(mem.data(), pc + 17);
-            uint16_t a = read_addr_cpu(mem.data(), pc + 33);
-            uint16_t b = read_addr_cpu(mem.data(), pc + 49);
-
-            mem[d_addr] = mem[s_addr];
-            pc = (mem[d_addr] == 0) ? a : b;
-            modified_addr = d_addr;
-        }
-
-        if (modified_addr != -1) {
-            int page_idx = modified_addr >> 8;
-            int word_idx = page_idx >> 5;
-            int bit_in_word = page_idx & 31;
-            active_pages[word_idx] |= (1u << bit_in_word);
-        }
-
-        steps++;
-    }
+    // ...
 }
+*/
 
-void Miner::process_validation_queue() {
-    while (validation_running_) {
-        ValidationItem item;
-        bool has_item = false;
-        
-        {
-            std::lock_guard<std::mutex> lock(validation_mutex_);
-            if (!validation_queue_.empty()) {
-                item = validation_queue_.front();
-                validation_queue_.pop();
-                has_item = true;
-            }
-        }
-        
-        if (has_item) {
-            std::vector<uint8_t> temp_mem(mem_size_);
-            generate_seeds(item.seed_offset, 1, temp_mem.data());
-
-            int32_t pc = 0;
-            int64_t steps = 0;
-            int64_t flip_count = 0;
-            uint32_t active_pages[PAGE_BITMAP_SIZE] = {};
-
-            run_cpu_vm_with_metrics(temp_mem, pc, steps, 1000000, flip_count, active_pages);
-
+/*
             if (steps >= 1000000) {
                 run_cpu_vm_with_metrics(temp_mem, pc, steps, 10000000, flip_count, active_pages);
 
@@ -1084,3 +1123,4 @@ void Miner::process_validation_queue() {
         }
     }
 }
+*/
