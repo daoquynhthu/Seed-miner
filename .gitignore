@@ -1,0 +1,7 @@
+build/
+*.bin
+*.dat
+*.csv
+*.exe
+.vs/
+out/
